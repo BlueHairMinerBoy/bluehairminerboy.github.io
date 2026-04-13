@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RSA SecurID Setup</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, Helvetica, Arial, sans-serif;
+    background: #1a1a2e;
+    color: #eaeaea;
+    padding: 20px;
+    min-height: 100vh;
+  }
+  h1 { font-size: 20px; margin-bottom: 6px; color: #4fc3f7; }
+  p.subtitle { font-size: 13px; color: #999; margin-bottom: 24px; }
+  label { display: block; font-size: 13px; color: #aaa; margin-bottom: 4px; margin-top: 14px; }
+  input[type=text], input[type=url], input[type=password] {
+    width: 100%; padding: 10px 12px;
+    background: #16213e; border: 1px solid #333; border-radius: 6px;
+    color: #eaeaea; font-size: 15px;
+  }
+  input:focus { outline: none; border-color: #4fc3f7; }
+  button {
+    margin-top: 24px; width: 100%; padding: 12px;
+    background: #4fc3f7; border: none; border-radius: 6px;
+    color: #1a1a2e; font-size: 16px; font-weight: bold; cursor: pointer;
+  }
+  button:disabled { background: #444; color: #888; cursor: not-allowed; }
+  #status {
+    margin-top: 16px; padding: 12px; border-radius: 6px;
+    font-size: 13px; display: none;
+  }
+  #status.info    { background: #1a3a4e; border: 1px solid #4fc3f7; color: #4fc3f7; display: block; }
+  #status.success { background: #1a3a1a; border: 1px solid #4caf50; color: #4caf50; display: block; }
+  #status.error   { background: #3a1a1a; border: 1px solid #f44336; color: #f44336; display: block; }
+  details { margin-top: 24px; }
+  summary {
+    cursor: pointer; font-size: 13px; color: #4fc3f7;
+    padding: 8px; background: #16213e; border-radius: 6px;
+  }
+  details > div { padding: 12px 0; }
+  hr { border: none; border-top: 1px solid #333; margin: 20px 0; }
+</style>
+</head>
+<body>
+
+<h1>RSA SecurID Setup</h1>
+<p class="subtitle">Provision your token via CT-KIP or enter the seed manually.</p>
+
+<!-- ===== CT-KIP Provisioning ===== -->
+<label for="url">Provisioning URL</label>
+<input type="url" id="url" placeholder="https://securid.example.com/cgi-bin/ctkip.cgi"
+       autocapitalize="none" autocorrect="off">
+
+<label for="code">Activation Code</label>
+<input type="text" id="code" placeholder="1234-5678"
+       autocapitalize="none" autocorrect="off" autocomplete="one-time-code">
+
+<label for="pin">PIN</label>
+<input type="password" id="pin" placeholder="Your numeric PIN" inputmode="numeric">
+
+<button id="provision-btn" onclick="provision()">Provision Token</button>
+
+<div id="status"></div>
+
+<!-- ===== Manual Fallback ===== -->
+<details>
+  <summary>Manual seed entry (if CT-KIP fails)</summary>
+  <div>
+    <p style="font-size:12px;color:#888;margin-bottom:12px;">
+      Use <code style="color:#4fc3f7">stoken --export-seed</code> to extract the 32-character
+      hex seed from your .sdtid file, then paste it here.
+    </p>
+    <label for="manual-seed">Seed (32 hex characters)</label>
+    <input type="text" id="manual-seed" placeholder="0102030405060708090a0b0c0d0e0f10"
+           autocapitalize="none" autocorrect="off" maxlength="32">
+
+    <label for="manual-serial">Serial number (12 digits)</label>
+    <input type="text" id="manual-serial" placeholder="000000000001" maxlength="12"
+           autocapitalize="none" autocorrect="off" inputmode="numeric">
+
+    <label for="manual-digits">Number of digits</label>
+    <input type="text" id="manual-digits" value="6" maxlength="1" inputmode="numeric">
+
+    <label for="manual-interval">Interval (seconds)</label>
+    <input type="text" id="manual-interval" value="60" maxlength="2" inputmode="numeric">
+
+    <button onclick="manualProvision()" style="background:#81c784;margin-top:16px;">
+      Use Manual Seed
+    </button>
+  </div>
+</details>
+
+<script>
+// -------------------------------------------------------------------------
+// Utility: show status message
+// -------------------------------------------------------------------------
+function setStatus(msg, type) {
+  var el = document.getElementById('status');
+  el.textContent = msg;
+  el.className = type;
+}
+
+// -------------------------------------------------------------------------
+// Utility: hex string → Uint8Array
+// -------------------------------------------------------------------------
+function hexToBytes(hex) {
+  hex = hex.replace(/\s/g, '');
+  var arr = new Uint8Array(hex.length / 2);
+  for (var i = 0; i < arr.length; i++)
+    arr[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return arr;
+}
+
+// -------------------------------------------------------------------------
+// Utility: Uint8Array → hex string
+// -------------------------------------------------------------------------
+function bytesToHex(arr) {
+  return Array.from(arr).map(function(b) {
+    return b.toString(16).padStart(2, '0');
+  }).join('');
+}
+
+// -------------------------------------------------------------------------
+// Utility: base64url-encode a Uint8Array
+// -------------------------------------------------------------------------
+function toBase64(arr) {
+  var bin = '';
+  arr.forEach(function(b) { bin += String.fromCharCode(b); });
+  return btoa(bin);
+}
+
+// -------------------------------------------------------------------------
+// Utility: base64-decode to Uint8Array
+// -------------------------------------------------------------------------
+function fromBase64(s) {
+  var bin = atob(s.replace(/-/g, '+').replace(/_/g, '/'));
+  var arr = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return arr;
+}
+
+// -------------------------------------------------------------------------
+// CT-KIP key derivation (RFC 4793 §7.1)
+//
+// K = PBKDF2-HMAC-SHA1(password=activationCodeBytes,
+//                      salt=clientNonce, iterations=1, keyLen=16)
+//
+// The activation code is stripped of dashes and spaces, then its ASCII
+// bytes are used directly as the PBKDF2 password.
+// -------------------------------------------------------------------------
+async function deriveKey(activationCode, clientNonce) {
+  var codeStr = activationCode.replace(/[-\s]/g, '');
+  var enc = new TextEncoder();
+  var keyMaterial = await crypto.subtle.importKey(
+    'raw', enc.encode(codeStr),
+    { name: 'PBKDF2' }, false, ['deriveBits']
+  );
+  var bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: clientNonce, iterations: 1, hash: 'SHA-1' },
+    keyMaterial, 128
+  );
+  return new Uint8Array(bits);
+}
+
+// -------------------------------------------------------------------------
+// Build the CT-KIP ClientHello XML body (RFC 4793)
+//
+// The encrypted nonce is: AES-128-ECB(K, clientNonce).
+// We use AES-CBC with an all-zero IV and a single block, which is equivalent
+// to AES-ECB for a single block (no chaining).
+// -------------------------------------------------------------------------
+async function buildClientHello(clientNonce, K) {
+  var aesKey = await crypto.subtle.importKey(
+    'raw', K,
+    { name: 'AES-CBC' }, false, ['encrypt']
+  );
+  var zeroIv = new Uint8Array(16);
+  var encNonce = await crypto.subtle.encrypt(
+    { name: 'AES-CBC', iv: zeroIv },
+    aesKey, clientNonce
+  );
+  // AES-CBC(zero-IV, 16-byte plaintext) = AES-ECB(16-byte plaintext).
+  // The output is 32 bytes (16-byte ciphertext + 16-byte PKCS7-padded block).
+  // We only need the first 16 bytes.
+  var encNonceBytes = new Uint8Array(encNonce).slice(0, 16);
+
+  return '<?xml version="1.0" encoding="UTF-8"?>' +
+    '<CT-KIP:ClientHello' +
+    ' xmlns:CT-KIP="urn:ietf:params:xml:ns:ctkip"' +
+    ' xmlns:xenc="http://www.w3.org/2001/04/xmlenc#"' +
+    ' Version="1.0">' +
+    '<CT-KIP:TokenType>urn:ietf:params:xml:ns:ctkip:tkntypes:SecurID-AES-tokentype</CT-KIP:TokenType>' +
+    '<CT-KIP:Mac Algorithm="http://www.rsasecurity.com/names/ctkip/algorithms/hmac-sha1-160">' +
+      '<CT-KIP:EncryptedNonce>' + toBase64(encNonceBytes) + '</CT-KIP:EncryptedNonce>' +
+    '</CT-KIP:Mac>' +
+    '<CT-KIP:Request>' +
+      '<CT-KIP:ClientID>' + navigator.userAgent.substring(0, 32) + '</CT-KIP:ClientID>' +
+    '</CT-KIP:Request>' +
+    '</CT-KIP:ClientHello>';
+}
+
+// -------------------------------------------------------------------------
+// Parse the CT-KIP ServerHello XML response.
+//
+// Expected fields:
+//   <CT-KIP:EncryptedToken> — base64 AES-128-CBC encrypted seed
+//   <CT-KIP:IV>             — base64 IV used for decryption
+//   serialNumber (attribute or element)
+//   digits, interval parameters
+//
+// NOTE: The exact XML schema varies between RSA server versions.
+// If your server uses a different schema, edit the XPath queries below.
+// -------------------------------------------------------------------------
+function parseServerHello(xmlText) {
+  var parser = new DOMParser();
+  var doc = parser.parseFromString(xmlText, 'application/xml');
+
+  if (doc.documentElement.nodeName === 'parsererror') {
+    throw new Error('Server returned invalid XML: ' + xmlText.substring(0, 200));
+  }
+
+  // Try multiple element name patterns (RSA uses different versions)
+  function findText(names) {
+    for (var i = 0; i < names.length; i++) {
+      var els = doc.getElementsByTagNameNS('*', names[i]);
+      if (els.length > 0 && els[0].textContent.trim())
+        return els[0].textContent.trim();
+      // Also try without namespace
+      els = doc.getElementsByTagName(names[i]);
+      if (els.length > 0 && els[0].textContent.trim())
+        return els[0].textContent.trim();
+    }
+    return null;
+  }
+
+  var encTokenB64 = findText(['EncryptedToken', 'TokenKey', 'Key']);
+  if (!encTokenB64) throw new Error('No encrypted token in server response');
+
+  var ivB64 = findText(['IV', 'Iv', 'IVValue']);
+  var iv = ivB64 ? fromBase64(ivB64) : new Uint8Array(16); // zero IV if not provided
+
+  var serial = findText(['SerialNumber', 'Serial', 'TokenSerial']) || '000000000000';
+  // Normalize serial: keep only digits, pad/truncate to 12
+  serial = serial.replace(/\D/g, '').padStart(12, '0').substring(0, 12);
+
+  var digitsStr = findText(['Digits', 'TokenDigits', 'Length']);
+  var digits = digitsStr ? parseInt(digitsStr, 10) : 6;
+  if (digits !== 6 && digits !== 8) digits = 6;
+
+  var intervalStr = findText(['Interval', 'TokenInterval', 'Period']);
+  var interval = intervalStr ? parseInt(intervalStr, 10) : 60;
+  if (interval !== 30 && interval !== 60) interval = 60;
+
+  return {
+    encToken: fromBase64(encTokenB64),
+    iv: iv,
+    serial: serial,
+    digits: digits,
+    interval: interval
+  };
+}
+
+// -------------------------------------------------------------------------
+// Decrypt the token seed from the server's response.
+// Seed is AES-128-CBC encrypted with the derived key K.
+// -------------------------------------------------------------------------
+async function decryptSeed(encToken, K, iv) {
+  var aesKey = await crypto.subtle.importKey(
+    'raw', K,
+    { name: 'AES-CBC' }, false, ['decrypt']
+  );
+  var decrypted = await crypto.subtle.decrypt(
+    { name: 'AES-CBC', iv: iv },
+    aesKey, encToken
+  );
+  // The first 16 bytes are the seed; the server may send more metadata.
+  return new Uint8Array(decrypted).slice(0, 16);
+}
+
+// -------------------------------------------------------------------------
+// Send provisioned data back to pebble-js-app.js via the close URL.
+// -------------------------------------------------------------------------
+function sendToPebble(seedHex, serial, digits, interval, pin) {
+  var result = JSON.stringify({
+    seed: seedHex,
+    serial: serial,
+    digits: digits,
+    interval: interval,
+    pin: pin
+  });
+  window.location = 'pebblejs://close#' + encodeURIComponent(result);
+}
+
+// -------------------------------------------------------------------------
+// CT-KIP Provision
+// -------------------------------------------------------------------------
+async function provision() {
+  var url      = document.getElementById('url').value.trim();
+  var code     = document.getElementById('code').value.trim();
+  var pin      = document.getElementById('pin').value.trim();
+
+  if (!url || !code) {
+    setStatus('Please enter the provisioning URL and activation code.', 'error');
+    return;
+  }
+  if (!/^\d+$/.test(pin) && pin !== '') {
+    setStatus('PIN must be numeric digits only.', 'error');
+    return;
+  }
+
+  var btn = document.getElementById('provision-btn');
+  btn.disabled = true;
+  setStatus('Generating client nonce...', 'info');
+
+  try {
+    // Step 1: Random 16-byte client nonce
+    var clientNonce = crypto.getRandomValues(new Uint8Array(16));
+
+    // Step 2: Derive key from activation code
+    setStatus('Deriving key from activation code...', 'info');
+    var K = await deriveKey(code, clientNonce);
+
+    // Step 3: Build and send ClientHello
+    setStatus('Contacting provisioning server...', 'info');
+    var helloXml = await buildClientHello(clientNonce, K);
+
+    var resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/vnd.ietf.ct-kip+xml; charset=utf-8',
+        'Accept': 'application/vnd.ietf.ct-kip+xml'
+      },
+      body: helloXml
+    });
+
+    if (!resp.ok) {
+      throw new Error('Server error: HTTP ' + resp.status + ' ' + resp.statusText);
+    }
+
+    var xmlText = await resp.text();
+    setStatus('Decrypting token seed...', 'info');
+
+    // Step 4: Parse server response
+    var parsed = parseServerHello(xmlText);
+
+    // Step 5: Decrypt the seed
+    var seed = await decryptSeed(parsed.encToken, K, parsed.iv);
+    var seedHex = bytesToHex(seed);
+
+    setStatus('Token provisioned! Sending to watch...', 'success');
+    sendToPebble(seedHex, parsed.serial, parsed.digits, parsed.interval, pin);
+
+  } catch (err) {
+    setStatus('Provisioning failed: ' + err.message + '\n\nTry the manual seed entry below.', 'error');
+    btn.disabled = false;
+  }
+}
+
+// -------------------------------------------------------------------------
+// Manual seed entry fallback
+// -------------------------------------------------------------------------
+function manualProvision() {
+  var seedHex  = document.getElementById('manual-seed').value.trim().toLowerCase();
+  var serial   = document.getElementById('manual-serial').value.trim();
+  var digits   = parseInt(document.getElementById('manual-digits').value, 10) || 6;
+  var interval = parseInt(document.getElementById('manual-interval').value, 10) || 60;
+  var pin      = document.getElementById('pin').value.trim();
+
+  if (!/^[0-9a-f]{32}$/.test(seedHex)) {
+    setStatus('Seed must be exactly 32 hex characters (0-9, a-f).', 'error');
+    return;
+  }
+  if (!/^\d{12}$/.test(serial)) {
+    setStatus('Serial must be exactly 12 numeric digits.', 'error');
+    return;
+  }
+  if (digits !== 6 && digits !== 8) {
+    setStatus('Digits must be 6 or 8.', 'error');
+    return;
+  }
+  if (interval !== 30 && interval !== 60) {
+    setStatus('Interval must be 30 or 60.', 'error');
+    return;
+  }
+
+  setStatus('Sending to watch...', 'success');
+  sendToPebble(seedHex, serial, digits, interval, pin);
+}
+</script>
+</body>
+</html>
